@@ -28,6 +28,7 @@ TESSERACT_PATHS = [
     r"C:\Program Files\Tesseract-OCR\tesseract.exe",
     r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
     r"C:\Users\nishc\AppData\Local\Programs\Tesseract-OCR\tesseract.exe",
+    r"C:\Users\SRIJAN S RAO\AppData\Local\Programs\Tesseract-OCR\tesseract.exe",
 ]
 
 def _configure_tesseract():
