@@ -71,4 +71,5 @@ class AIAnalysisResponse(BaseModel):
     risk_score: float
     recommendation: str
     conflicts: list[dict]
+    is_tampered: bool = False
     message: str

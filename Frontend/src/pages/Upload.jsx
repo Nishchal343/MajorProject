@@ -37,14 +37,17 @@ const Upload = () => {
       const riskScore = analyzeRes.data.risk_score || 0;
       const conflictsData = analyzeRes.data.conflicts || [];
       const conflictCount = Array.isArray(conflictsData) ? conflictsData.length : conflictsData;
-      const isTampered = riskScore > 0.5;
+      // Use the backend's tamper detection (cross-document hash + content comparison)
+      const isTampered = analyzeRes.data.is_tampered || false;
 
       setResult({
         risk_score: riskScore,
         recommendation: analyzeRes.data.recommendation || 'No recommendation available.',
         conflicts: conflictCount,
         blockchainStatus: isTampered ? 'TAMPERED' : 'AUTHENTIC',
-        blockchainMessage: isTampered ? 'Hash Mismatch Detected on Ganache' : 'Hash Matches On-Chain Record'
+        blockchainMessage: isTampered 
+          ? 'Document content differs from reference. Tampering detected!' 
+          : 'Hash Matches On-Chain Record'
       });
       setStatus('complete');
 

@@ -336,9 +336,12 @@ def run_ai_analysis(
             detail="Stored NLP entities are corrupted.",
         )
 
-    # Run AI analysis
+    # Run AI analysis (with cross-document comparison)
     ocr_text = doc["ocr_text"] or ""
-    ai_result = analyze_document(doc["case_id"], ocr_text, entities)
+    ai_result = analyze_document(
+        doc["case_id"], ocr_text, entities,
+        doc_id=doc_id, doc_hash=doc.get("sha256_hash", ""),
+    )
 
     # Store results in database
     conn = get_connection()
@@ -357,7 +360,8 @@ def run_ai_analysis(
         role=user["role"],
         details=(
             f"AI analysis on document #{doc_id} (case #{doc['case_id']}): "
-            f"risk={ai_result['risk_score']}, conflicts={ai_result['conflict_count']}"
+            f"risk={ai_result['risk_score']}, conflicts={ai_result['conflict_count']}, "
+            f"tampered={ai_result['is_tampered']}"
         ),
     )
 
@@ -367,6 +371,7 @@ def run_ai_analysis(
         "risk_score": ai_result["risk_score"],
         "recommendation": ai_result["recommendation"],
         "conflicts": ai_result["conflicts"],
+        "is_tampered": ai_result["is_tampered"],
         "message": f"AI analysis complete. Risk score: {ai_result['risk_score']}",
     }
 
@@ -406,8 +411,14 @@ def process_all(
     nlp_result = process_text(ocr_result["text"])
     entities_json = json.dumps(nlp_result["entities"])
 
-    # Step 3: AI Analysis
-    ai_result = analyze_document(doc["case_id"], nlp_result["cleaned_text"], nlp_result["entities"])
+    # Step 3: AI Analysis (with cross-document comparison)
+    ai_result = analyze_document(
+        doc["case_id"],
+        nlp_result["cleaned_text"],
+        nlp_result["entities"],
+        doc_id=doc_id,
+        doc_hash=doc.get("sha256_hash", ""),
+    )
 
     # Store all results at once
     conn = get_connection()
@@ -430,7 +441,8 @@ def process_all(
             f"Full pipeline on document #{doc_id}: "
             f"OCR={ocr_result['char_count']}chars, "
             f"NLP={nlp_result['entity_count']}entities, "
-            f"risk={ai_result['risk_score']}"
+            f"risk={ai_result['risk_score']}, "
+            f"tampered={ai_result['is_tampered']}"
         ),
     )
 
@@ -440,5 +452,6 @@ def process_all(
         "risk_score": ai_result["risk_score"],
         "recommendation": ai_result["recommendation"],
         "conflicts": ai_result["conflicts"],
+        "is_tampered": ai_result["is_tampered"],
         "message": "Full pipeline complete (OCR + NLP + AI).",
     }

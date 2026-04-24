@@ -35,6 +35,12 @@ RISK_WEIGHTS = {
     "area_mismatch": 0.20,
     "low_text_quality": 0.10,
     "missing_registry_id": 0.10,
+    # Tampering detection weights (cross-document comparison)
+    "hash_mismatch": 0.40,
+    "name_tampering": 0.35,
+    "date_tampering": 0.30,
+    "plot_tampering": 0.35,
+    "amount_tampering": 0.25,
 }
 
 
@@ -196,6 +202,123 @@ def check_duplicate_claims(case_id: int, entities: dict) -> list[dict]:
     return conflicts
 
 
+def check_cross_document_tampering(case_id: int, doc_id: int, current_hash: str, entities: dict) -> list[dict]:
+    """
+    Compare the current document against the FIRST (reference) document
+    in the same case to detect tampering.
+
+    If the case already has a verified document, any new document with
+    a different hash or different key fields is flagged as tampered.
+    """
+    conflicts = []
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    # Find the earliest analyzed document in this case (the reference)
+    cursor.execute("""
+        SELECT id, sha256_hash, nlp_entities, ocr_text
+        FROM documents
+        WHERE case_id = ?
+          AND id != ?
+          AND status = 'analyzed'
+        ORDER BY uploaded_at ASC
+        LIMIT 1
+    """, (case_id, doc_id))
+
+    ref_row = cursor.fetchone()
+    conn.close()
+
+    if ref_row is None:
+        # This is the first document — nothing to compare against
+        return conflicts
+
+    ref_hash = ref_row["sha256_hash"]
+    ref_entities_raw = ref_row["nlp_entities"]
+
+    # ── Check 1: File hash mismatch (different file = possible tampering) ──
+    if current_hash and ref_hash and current_hash != ref_hash:
+        conflicts.append({
+            "type": "hash_mismatch",
+            "severity": "critical",
+            "message": (
+                f"Document hash does NOT match the reference document (Doc #{ref_row['id']}). "
+                "The file content has been altered. This is a strong indicator of tampering."
+            ),
+        })
+
+    # ── Check 2: Compare key NLP entities for changes ──
+    if ref_entities_raw:
+        try:
+            ref_entities = json.loads(ref_entities_raw)
+        except (json.JSONDecodeError, TypeError):
+            ref_entities = {}
+
+        # Compare names
+        ref_names = set(n.lower().strip() for n in ref_entities.get("names", []))
+        cur_names = set(n.lower().strip() for n in entities.get("names", []))
+        if ref_names and cur_names and ref_names != cur_names:
+            added = cur_names - ref_names
+            removed = ref_names - cur_names
+            details = []
+            if removed:
+                details.append(f"removed: {', '.join(removed)}")
+            if added:
+                details.append(f"added: {', '.join(added)}")
+            conflicts.append({
+                "type": "name_tampering",
+                "severity": "critical",
+                "message": (
+                    f"Owner/party names differ from reference document. "
+                    f"Changes detected: {'; '.join(details)}. "
+                    "Name changes are a strong indicator of document forgery."
+                ),
+            })
+
+        # Compare dates
+        ref_dates = set(d.strip() for d in ref_entities.get("dates", []))
+        cur_dates = set(d.strip() for d in entities.get("dates", []))
+        if ref_dates and cur_dates and ref_dates != cur_dates:
+            conflicts.append({
+                "type": "date_tampering",
+                "severity": "critical",
+                "message": (
+                    f"Dates differ from reference document. "
+                    f"Reference: {', '.join(ref_dates)} vs Current: {', '.join(cur_dates)}. "
+                    "Date manipulation is a common form of document fraud."
+                ),
+            })
+
+        # Compare plot/survey numbers
+        ref_plots = set(p.lower().strip() for p in ref_entities.get("plot_numbers", []))
+        cur_plots = set(p.lower().strip() for p in entities.get("plot_numbers", []))
+        if ref_plots and cur_plots and ref_plots != cur_plots:
+            conflicts.append({
+                "type": "plot_tampering",
+                "severity": "critical",
+                "message": (
+                    f"Plot/survey numbers differ from reference document. "
+                    f"Reference: {', '.join(ref_plots)} vs Current: {', '.join(cur_plots)}. "
+                    "Property identification number changes indicate potential fraud."
+                ),
+            })
+
+        # Compare amounts
+        ref_amounts = set(a.strip() for a in ref_entities.get("amounts", []))
+        cur_amounts = set(a.strip() for a in entities.get("amounts", []))
+        if ref_amounts and cur_amounts and ref_amounts != cur_amounts:
+            conflicts.append({
+                "type": "amount_tampering",
+                "severity": "high",
+                "message": (
+                    f"Transaction amounts differ from reference document. "
+                    f"Reference: {', '.join(ref_amounts)} vs Current: {', '.join(cur_amounts)}."
+                ),
+            })
+
+    return conflicts
+
+
 # ══════════════════════════════════════════════════════════════
 #  RISK SCORE CALCULATION
 # ══════════════════════════════════════════════════════════════
@@ -257,7 +380,8 @@ def generate_recommendation(risk_score: float, conflicts: list[dict]) -> str:
 #  MAIN ANALYSIS PIPELINE
 # ══════════════════════════════════════════════════════════════
 
-def analyze_document(case_id: int, ocr_text: str, entities: dict) -> dict:
+def analyze_document(case_id: int, ocr_text: str, entities: dict,
+                     doc_id: int = 0, doc_hash: str = "") -> dict:
     """
     Run the full AI analysis pipeline on a document.
 
@@ -265,6 +389,8 @@ def analyze_document(case_id: int, ocr_text: str, entities: dict) -> dict:
         case_id:  The case this document belongs to.
         ocr_text: The cleaned OCR text.
         entities: The NLP-extracted entities dict.
+        doc_id:   The document ID (for cross-document comparison).
+        doc_hash: SHA-256 hash of the document file.
 
     Returns:
         dict with keys:
@@ -273,6 +399,7 @@ def analyze_document(case_id: int, ocr_text: str, entities: dict) -> dict:
             - rl_adjustment (float): adjustment factor applied
             - recommendation (str): Human-readable advisory
             - conflicts (list[dict]): All detected issues
+            - is_tampered (bool): True if tampering was detected
     """
     all_conflicts = []
 
@@ -287,6 +414,17 @@ def analyze_document(case_id: int, ocr_text: str, entities: dict) -> dict:
 
     # Rule 4: Check for duplicate property claims across cases
     all_conflicts.extend(check_duplicate_claims(case_id, entities))
+
+    # Rule 5: Cross-document tampering detection (compare against reference)
+    tampering_conflicts = check_cross_document_tampering(
+        case_id, doc_id, doc_hash, entities
+    )
+    all_conflicts.extend(tampering_conflicts)
+
+    # Determine if tampering was detected
+    tampering_types = {"hash_mismatch", "name_tampering", "date_tampering",
+                       "plot_tampering", "amount_tampering"}
+    is_tampered = any(c["type"] in tampering_types for c in all_conflicts)
 
     # Calculate base risk score
     base_risk_score = calculate_risk_score(all_conflicts)
@@ -312,4 +450,5 @@ def analyze_document(case_id: int, ocr_text: str, entities: dict) -> dict:
         "recommendation": recommendation,
         "conflicts": all_conflicts,
         "conflict_count": len(all_conflicts),
+        "is_tampered": is_tampered,
     }
